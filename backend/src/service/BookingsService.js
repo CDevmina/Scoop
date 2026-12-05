@@ -3,83 +3,160 @@
 const { getDB } = require('../utils/mongoUtil');
 const { ObjectId } = require('mongodb');
 const { getSocketIO } = require('../utils/socketUtil');
+const BookingSessionService = require('../utils/redisService');
+const Sessions = require('./SessionsService');
+const { activeBookingQuery } = require('../utils/bookingFilters');
+const { LimitError } = require('../utils/errors');
+const { CAPACITY } = require('../utils/seatLayout');
+const limits = require('../config/limits');
+
+const sameSeats = (a, b) => a.length === b.length && a.every((seat) => b.includes(seat));
+
+const seatCount = (bookings) => bookings.reduce((sum, b) => sum + (b.seats ? b.seats.length : 0), 0);
+
+// Per-showing booking caps: per address, per account (except the shared demo
+// account), and for the demo account as a whole.
+async function assertBookingCaps(db, showtimeId, seats, holder) {
+  const bookings = db.collection('bookings');
+
+  const fromClient = seatCount(await bookings.find(
+    activeBookingQuery({ showtimeId, clientKey: holder.clientKey })
+  ).toArray());
+  if (fromClient + seats > limits.MAX_BOOKED_SEATS_PER_CLIENT_PER_SHOWTIME) {
+    throw new LimitError(
+      `You can book at most ${limits.MAX_BOOKED_SEATS_PER_CLIENT_PER_SHOWTIME} seats for one showing.`
+    );
+  }
+
+  if (holder.isDemo) {
+    const demoCap = Math.floor(CAPACITY * limits.MAX_DEMO_SHARE_PER_SHOWTIME);
+    const fromDemo = seatCount(await bookings.find(
+      activeBookingQuery({ showtimeId, isDemo: true })
+    ).toArray());
+    if (fromDemo + seats > demoCap) {
+      throw new LimitError(
+        'The demo account has booked as many seats for this showing as it can. Try another showing.'
+      );
+    }
+  } else {
+    const fromUser = seatCount(await bookings.find(
+      activeBookingQuery({ showtimeId, userId: ObjectId.createFromHexString(holder.userId) })
+    ).toArray());
+    if (fromUser + seats > limits.MAX_BOOKED_SEATS_PER_USER_PER_SHOWTIME) {
+      throw new LimitError(
+        `You can book at most ${limits.MAX_BOOKED_SEATS_PER_USER_PER_SHOWTIME} seats for one showing.`
+      );
+    }
+  }
+}
 
 /**
- * Create a new booking
+ * Create a new booking from a seat hold.
  *
- * body Booking 
+ * The booking must name a live hold the caller owns, and cover exactly the
+ * seats on it. It stays PENDING until paid, and stops blocking its seats when
+ * the hold's time runs out.
+ *
+ * body Booking
+ * holder { userId, isDemo, clientKey }
  * returns Booking
  **/
-exports.createBooking = async function (body, userId) {
+exports.createBooking = async function (body, holder) {
   const db = getDB();
 
   try {
-    // Validate seats array
+    if (!body.sessionId) {
+      throw new Error('Pick your seats first: a booking needs a seat hold');
+    }
     if (!body.seats || !Array.isArray(body.seats) || body.seats.length === 0) {
       throw new Error('Seats cannot be empty');
     }
 
-    // Calculate total tickets from seat objects
-    const totalSeats = body.seats.length;
-    const totalTickets = body.adultTickets + body.childTickets;
-
-    if (totalTickets !== totalSeats) {
-      throw new Error(`Number of tickets (${totalTickets}) must match number of seats (${totalSeats})`);
+    const hold = await Sessions.ownedHold(body.sessionId, holder);
+    if (hold.bookingId) {
+      throw new Error('This hold has already been booked');
     }
 
-    // First, verify the movie exists
-    const movie = await db.collection('movies').findOne({
-      _id: ObjectId.createFromHexString(body.movieId)
-    });
+    const seatNumbers = body.seats.map((s) => s && s.seatNumber);
+    if (body.showtimeId !== hold.showtimeId || !sameSeats(seatNumbers, hold.selectedSeats)) {
+      throw new Error('The booking must be for the seats on your hold');
+    }
 
+    const totalTickets = body.adultTickets + body.childTickets;
+    if (totalTickets !== seatNumbers.length) {
+      throw new Error(`Number of tickets (${totalTickets}) must match number of seats (${seatNumbers.length})`);
+    }
+
+    // The movie must be the one actually showing at this showtime
+    const movie = await db.collection('movies').findOne({
+      _id: ObjectId.createFromHexString(body.movieId),
+      'cinemas.formats.showtimes.showtimeId': hold.showtimeId
+    });
     if (!movie) {
       throw new Error('Invalid movie ID: Movie not found');
     }
 
-    // Verify the seats are still available
-    const existingBookings = await db.collection('bookings').find({
-      movieId: ObjectId.createFromHexString(body.movieId),
-      showtimeId: body.showtimeId,
-      'seats.seatNumber': { $in: body.seats.map(s => s.seatNumber) },
-      status: { $ne: 'CANCELLED' }
-    }).toArray();
+    await assertBookingCaps(db, hold.showtimeId, seatNumbers.length, holder);
 
+    const existingBookings = await db.collection('bookings').find(activeBookingQuery({
+      showtimeId: hold.showtimeId,
+      'seats.seatNumber': { $in: seatNumbers }
+    })).toArray();
     if (existingBookings.length > 0) {
       throw new Error('One or more selected seats are already booked');
     }
 
-    // Create the booking
     const booking = {
-      bookingNumber: body.bookingNumber,
-      movieId: ObjectId.createFromHexString(body.movieId),
-      userId: ObjectId.createFromHexString(userId),
-      showtimeId: body.showtimeId,
-      seats: body.seats,
+      bookingNumber: hold.bookingNumber,
+      movieId: movie._id,
+      userId: ObjectId.createFromHexString(holder.userId),
+      showtimeId: hold.showtimeId,
+      seats: seatNumbers.map((seatNumber) => ({ seatNumber })),
       adultTickets: body.adultTickets,
       childTickets: body.childTickets,
       amount: body.amount,
       status: 'PENDING',
       createdAt: new Date(),
+      expiresAt: new Date(hold.expiresAt),
+      sessionId: hold.sessionId,
+      clientKey: holder.clientKey,
+      isDemo: holder.isDemo,
       paypalOrderId: body.paypalOrderId || null
     };
 
     const result = await db.collection('bookings').insertOne(booking);
+    await BookingSessionService.attachBooking(hold, result.insertedId.toString());
     const createdBooking = await db.collection('bookings').findOne({
       _id: result.insertedId
     });
 
-    // Emit socket event for booked seats
     const io = getSocketIO();
-    io.to(`showtime-${body.showtimeId}`).emit('seats-booked', {
-      seats: body.seats.map(seat => seat.seatNumber),
-      showtimeId: body.showtimeId,
+    io.to(`showtime-${hold.showtimeId}`).emit('seats-booked', {
+      seats: seatNumbers,
+      showtimeId: hold.showtimeId,
       bookingId: createdBooking._id.toString()
     });
 
     return createdBooking;
   } catch (err) {
-    throw new Error('Error creating booking: ' + err.message);
+    const wrapped = new Error('Error creating booking: ' + err.message);
+    wrapped.status = err.status;
+    throw wrapped;
   }
+};
+
+/**
+ * Cancel a booking that was never paid, when its hold is given up.
+ **/
+exports.cancelUnpaidBooking = async function (bookingId, userId) {
+  await getDB().collection('bookings').updateOne(
+    {
+      _id: ObjectId.createFromHexString(bookingId),
+      userId: ObjectId.createFromHexString(userId),
+      status: 'PENDING'
+    },
+    { $set: { status: 'CANCELLED', updatedAt: new Date() } }
+  );
 };
 
 /**
@@ -101,8 +178,17 @@ exports.processPayment = async function (body, userId) {
       throw new Error('Booking not found or unauthorized');
     }
 
-    if (booking.status === 'CONFIRMED' || booking.status === 'FAILED') {
+    if (booking.status !== 'PENDING') {
       throw new Error('Booking already processed');
+    }
+
+    // Seats are only kept for as long as the hold lasted
+    if (!booking.expiresAt || booking.expiresAt <= new Date()) {
+      await db.collection('bookings').updateOne(
+        { _id: booking._id, status: 'PENDING' },
+        { $set: { status: 'EXPIRED', updatedAt: new Date() } }
+      );
+      throw new Error('Your seat hold ran out before payment. Please pick your seats again.');
     }
 
     // Demo payments are only accepted when the server runs in demo mode
@@ -113,7 +199,8 @@ exports.processPayment = async function (body, userId) {
     // Check payment status and PayPal order ID
     const isPaymentSuccessful = body.status === 'COMPLETED' && body.paypalOrderId;
 
-    // Update booking status based on payment result
+    // Update booking status based on payment result. A paid booking keeps
+    // its seats for good, so its expiry goes.
     await db.collection('bookings').updateOne(
       { _id: booking._id },
       {
@@ -123,9 +210,19 @@ exports.processPayment = async function (body, userId) {
           paymentMethod: body.paymentMethod,
           amount: body.amount,
           updatedAt: new Date()
-        }
+        },
+        ...(isPaymentSuccessful ? { $unset: { expiresAt: '' } } : {})
       }
     );
+
+    // The hold has done its job. Its seats are booked now, so there's
+    // nothing to announce.
+    if (isPaymentSuccessful && booking.sessionId) {
+      const hold = await BookingSessionService.getSession(booking.sessionId);
+      if (hold) {
+        await BookingSessionService.deleteSession(hold, { announce: false });
+      }
+    }
 
     return {
       paypalOrderId: body.paypalOrderId,
@@ -184,13 +281,15 @@ exports.getShowtimeDetails = async function (showtimeId) {
     if (!showtimeDetails) {
       throw new Error('Showtime details not found');
     }
-    const bookings = await db.collection('bookings').find({
-      showtimeId: showtimeId
-    }).toArray();
+    const bookings = await db.collection('bookings').find(
+      activeBookingQuery({ showtimeId: showtimeId })
+    ).toArray();
 
-    const bookedSeats = bookings
-      .filter(booking => booking.status === 'PENDING' || booking.status === 'CONFIRMED')
-      .flatMap(booking => booking.seats.map(seat => seat.seatNumber));
+    const bookedSeats = bookings.flatMap(booking => booking.seats.map(seat => seat.seatNumber));
+
+    // Seats other people are holding right now, so a fresh page shows them
+    // as taken without waiting for the next socket event.
+    const heldSeats = await BookingSessionService.heldSeats(showtimeId);
 
     return {
       showtimeId: showtimeId,
@@ -203,6 +302,7 @@ exports.getShowtimeDetails = async function (showtimeId) {
       adultTicketPrice,
       kidTicketPrice,
       bookedSeats,
+      heldSeats,
       tallBanner: movie.tallBanner
     };
   } catch (err) {

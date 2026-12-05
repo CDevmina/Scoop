@@ -579,6 +579,25 @@ paths:
       security:
         - BearerAuth: []
       x-swagger-router-controller: Sessions
+    delete:
+      tags:
+        - BookingSessions
+      summary: Give up a seat hold and free its seats
+      operationId: deleteBookingSession
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Hold released
+        "404":
+          description: Session not found
+      security:
+        - BearerAuth: []
+      x-swagger-router-controller: Sessions
 components:
   schemas:
     UserRegister:
@@ -754,12 +773,16 @@ components:
         showtimeId:
           type: string
           example: 60f1b7e7c50b02b4c8cfc047
+        sessionId:
+          type: string
+          description: The seat hold this booking is made from. Required when creating a booking.
+          example: hold_0b7c4e8e-5d1f-4c55-9a59-2f8f0a9a1c11
         paypalOrderId:
           type: string
           example: "pay_123456789"
         status:
           type: string
-          enum: ["PENDING", "CONFIRMED", "CANCELLED"]
+          enum: ["PENDING", "CONFIRMED", "CANCELLED", "FAILED", "EXPIRED"]
         amount:
           type: number
         createdAt:

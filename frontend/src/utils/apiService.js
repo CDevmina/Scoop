@@ -210,6 +210,18 @@ export const updateBookingSession = async (sessionId, sessionData) => {
     return handleResponse(response);
 };
 
+// keepalive lets the request finish while the page is being closed
+export const deleteBookingSession = async (sessionId, { keepalive = false } = {}) => {
+    const response = await fetch(`${API_BASE_URL}/booking/session/${sessionId}`, {
+        method: 'DELETE',
+        headers: getHeaders(),
+        keepalive
+    });
+    if (!response.ok && response.status !== 404) {
+        await handleResponse(response);
+    }
+};
+
 export const processPayment = async (paymentData) => {
     const response = await fetch(`${API_BASE_URL}/booking/payment`, {
         method: 'POST',

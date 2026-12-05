@@ -2,7 +2,7 @@ import { useEffect, useState, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import styles from "./CSS/Payment.module.css";
 import TermsModal from "../components/TermsModal";
-import { fetchSession, clearSession } from "../utils/sessionService";
+import { fetchSession, clearSession, releaseSession } from "../utils/sessionService";
 import {
   getShowtimeDetails,
   getUserDetails,
@@ -16,11 +16,20 @@ import LoadingScreen from "../components/LoadingScreen";
 // the booking without taking any payment.
 const DEMO_PAYMENT = !import.meta.env.VITE_PAYPAL_CLIENT_ID;
 
+// React's dev mode mounts every page twice, so the release on leaving waits
+// a tick and is called off if the page comes straight back.
+let pendingRelease = null;
+
 const Payment = () => {
   const navigate = useNavigate();
 
-  // State for timer
-  const [timeLeft, setTimeLeft] = useState(600);
+  // The hold's countdown, carried over from the seat picker
+  const [expiresAt, setExpiresAt] = useState(null);
+  const [now, setNow] = useState(Date.now());
+  const [sessionId, setSessionId] = useState(null);
+  // Set when the hold should survive this page closing: after paying, or
+  // when going back to change seats
+  const keepHold = useRef(false);
 
   // States from session
   const [showtimeDetails, setShowtimeDetails] = useState(null);
@@ -59,6 +68,8 @@ const Payment = () => {
         setAdultTickets(sessionData.adultTickets || 0);
         setChildTickets(sessionData.childTickets || 0);
         setBookingNumber(sessionData.bookingNumber);
+        setSessionId(sessionData.sessionId);
+        setExpiresAt(sessionData.expiresAt);
 
         // Fetch showtime details
         const details = await getShowtimeDetails(sessionData.showtimeId);
@@ -76,37 +87,35 @@ const Payment = () => {
     loadData();
   }, [navigate]);
 
-  // Handle continuing timer from seats (stored in localStorage)
   useEffect(() => {
-    const storedTimeLeft = parseInt(localStorage.getItem("timeLeft"), 10);
-    if (!isNaN(storedTimeLeft)) {
-      setTimeLeft(storedTimeLeft);
-    } else {
-      // If no timer found, treat as session ended
-      clearSession();
-      alert("Session expired or not found. Redirecting to home page.");
-      navigate("/");
-    }
-  }, [navigate]);
-
-  // Decrement the timer every second
-  useEffect(() => {
-    if (timeLeft <= 0) {
-      clearSession();
-      alert("Session expired! Redirecting to home page.");
-      navigate("/");
-      return;
-    }
-    const intervalId = setInterval(() => {
-      setTimeLeft((prev) => prev - 1);
-    }, 1000);
+    const intervalId = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(intervalId);
+  }, []);
+
+  const timeLeft = expiresAt ? Math.max(0, Math.round((expiresAt - now) / 1000)) : null;
+
+  useEffect(() => {
+    if (timeLeft !== 0) return;
+    releaseSession();
+    alert("Your seat hold ran out, so the seats went back on sale. Redirecting to home page.");
+    navigate("/");
   }, [timeLeft, navigate]);
 
-  // Update localStorage with the latest timeLeft
+  // Leaving without paying gives the seats back: closing the tab, or going
+  // anywhere other than back to the seat picker
   useEffect(() => {
-    localStorage.setItem("timeLeft", timeLeft.toString());
-  }, [timeLeft]);
+    clearTimeout(pendingRelease);
+    const handlePageHide = () => {
+      if (!keepHold.current) releaseSession({ keepalive: true });
+    };
+    window.addEventListener("pagehide", handlePageHide);
+    return () => {
+      window.removeEventListener("pagehide", handlePageHide);
+      if (!keepHold.current) {
+        pendingRelease = setTimeout(() => releaseSession(), 0);
+      }
+    };
+  }, []);
 
   // Handle escape key for closing modal
   useEffect(() => {
@@ -198,6 +207,7 @@ const Payment = () => {
 
       // 1. Create Booking
       const bookingData = {
+        sessionId,
         bookingNumber: bookingNumber,
         movieId: showtimeDetails.movieId,
         showtimeId: showtimeDetails.showtimeId,
@@ -221,9 +231,9 @@ const Payment = () => {
 
       await processPayment(paymentData);
 
-      // 3. Clear session and redirect
+      // 3. The server ended the hold when the payment went through
+      keepHold.current = true;
       clearSession();
-      localStorage.removeItem("timeLeft");
       navigate("/accept", {
         state: {
           booking: {
@@ -316,10 +326,7 @@ const Payment = () => {
     e.preventDefault();
 
     // Check that we still have time
-    if (timeLeft <= 0) {
-      clearSession();
-      alert("Session expired! Redirecting to home page.");
-      navigate("/");
+    if (timeLeft === 0) {
       return;
     }
 
@@ -369,7 +376,9 @@ const Payment = () => {
           <h1 className={`${styles.heading} ${styles.movieTitle}`}>
             Payment Summary
           </h1>
-          <div className={styles.timer}>{formatTime(timeLeft)}</div>
+          <div className={styles.timer} role="timer" aria-label="Time left to pay">
+            {timeLeft === null ? "--:--" : formatTime(timeLeft)}
+          </div>
         </header>
 
         <hr className={styles.divider} />
@@ -614,7 +623,8 @@ const Payment = () => {
                   type="button"
                   className={`${styles.actionButton} ${styles.backButton}`}
                   onClick={() => {
-                    clearSession();
+                    // Keep the hold so the seats are still there
+                    keepHold.current = true;
                     navigate(-1);
                   }}
                 >

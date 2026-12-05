@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useRef } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { FaMapMarkerAlt, FaCalendarAlt, FaClock } from "react-icons/fa";
 import { AnimatePresence, motion } from "motion/react";
@@ -12,16 +12,49 @@ import {
   createSession,
   fetchSession,
   updateSession,
-  clearSession,
+  releaseSession,
+  getHoldTag,
 } from "../utils/sessionService";
 
+const MAX_SEATS = 6;
+
+// Leaving the page gives the seats back. React's dev mode unmounts and
+// remounts every component once on purpose, so the release waits a tick and
+// is called off if the page comes straight back.
+let pendingRelease = null;
+
+// One load per showing at a time, so a double mount can't open two holds.
+const loads = new Map();
+const loadHold = (showtimeId) => {
+  if (!loads.has(showtimeId)) {
+    const run = (async () => {
+      try {
+        const existing = await fetchSession();
+        if (existing.showtimeId === showtimeId) return existing;
+        await releaseSession();
+      } catch {
+        // No hold, or it ran out: start a fresh one
+      }
+      return createSession({ showtimeId, selectedSeats: [], adultTickets: 0, childTickets: 0 });
+    })();
+    loads.set(showtimeId, run);
+    run.finally(() => loads.delete(showtimeId));
+  }
+  return loads.get(showtimeId);
+};
+
 const SeatsPage = () => {
-  const [timeLeft, setTimeLeft] = useState(900);
   const [selectedSeats, setSelectedSeats] = useState([]);
   const [adultTickets, setAdultTickets] = useState(0);
   const [childTickets, setChildTickets] = useState(0);
   const [showtimeDetails, setShowtimeDetails] = useState(null);
-  const [lockedSeats, setLockedSeats] = useState([]);
+  // seat -> when someone else's hold on it runs out
+  const [lockedSeats, setLockedSeats] = useState({});
+  const [expiresAt, setExpiresAt] = useState(null);
+  const [now, setNow] = useState(Date.now());
+  const [holdError, setHoldError] = useState(null);
+  const [ready, setReady] = useState(false);
+  const continuing = useRef(false);
   const navigate = useNavigate();
   const location = useLocation();
   const socket = getSocketIO();
@@ -50,6 +83,12 @@ const SeatsPage = () => {
       try {
         const details = await getShowtimeDetails(showtimeId);
         setShowtimeDetails(details);
+        // Seats other people are already holding
+        setLockedSeats((prev) => {
+          const next = { ...prev };
+          for (const { seat, expiresAt: until } of details.heldSeats || []) next[seat] = until;
+          return next;
+        });
       } catch (error) {
         console.error("Failed to fetch showtime details:", error);
       }
@@ -60,125 +99,95 @@ const SeatsPage = () => {
     }
   }, [showtimeId]);
 
+  const applyHold = (hold) => {
+    setSelectedSeats(hold.selectedSeats);
+    setAdultTickets(hold.adultTickets);
+    setChildTickets(hold.childTickets);
+    setExpiresAt(hold.expiresAt);
+  };
+
   useEffect(() => {
-    const loadSession = async () => {
-      try {
-        const existingSessionId = sessionStorage.getItem("bookingSessionId");
-
-        if (existingSessionId) {
-          // Try to fetch existing session
-          try {
-            const existingSession = await fetchSession();
-
-            // Check if session is for current showtime
-            if (existingSession && existingSession.showtimeId === showtimeId) {
-              // Use existing session
-              setSelectedSeats(existingSession.selectedSeats);
-              setAdultTickets(existingSession.adultTickets);
-              setChildTickets(existingSession.childTickets);
-              return;
-            }
-
-            // If different showtime, clear old session
-            sessionStorage.removeItem("bookingSessionId");
-          } catch (error) {
-            // Session fetch failed, clear invalid session
-            sessionStorage.removeItem("bookingSessionId");
-            throw error;
-          }
-        }
-
-        // Create new session
-        await createSession({
-          showtimeId,
-          selectedSeats: [],
-          adultTickets: 0,
-          childTickets: 0,
-        });
-
-        // Initialize with empty state
-        setSelectedSeats([]);
-        setAdultTickets(0);
-        setChildTickets(0);
-      } catch (error) {
-        console.error("Failed to load session:", error);
-      }
+    if (!showtimeId) return;
+    let cancelled = false;
+    loadHold(showtimeId)
+      .then((hold) => {
+        if (cancelled) return;
+        applyHold(hold);
+        setReady(true);
+      })
+      .catch((error) => {
+        if (!cancelled) setHoldError(error.message);
+      });
+    return () => {
+      cancelled = true;
     };
-
-    if (showtimeId) {
-      loadSession();
-    }
   }, [showtimeId]);
 
+  // Send seat changes to the server. If it says no (someone else got the
+  // seat, or a limit was hit), show why and go back to what the server has.
   useEffect(() => {
-    const updateSessionData = async () => {
-      try {
-        await updateSession({
-          showtimeId,
-          selectedSeats,
-          adultTickets,
-          childTickets,
-        });
-      } catch (error) {
-        console.error("Failed to update session:", error);
-      }
+    if (!ready) return;
+    let cancelled = false;
+    updateSession({ showtimeId, selectedSeats, adultTickets, childTickets })
+      .then(() => {
+        if (!cancelled) setHoldError(null);
+      })
+      .catch(async (error) => {
+        if (cancelled) return;
+        setHoldError(error.message);
+        try {
+          applyHold(await fetchSession());
+        } catch {
+          // The hold is gone; the timer below sends the visitor home
+          setExpiresAt(Date.now());
+        }
+      });
+    return () => {
+      cancelled = true;
     };
+  }, [ready, showtimeId, selectedSeats, adultTickets, childTickets]);
 
-    updateSessionData();
-  }, [showtimeId, selectedSeats, adultTickets, childTickets]);
+  // One clock for the countdown and for clearing other people's expired holds
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const timeLeft = expiresAt ? Math.max(0, Math.round((expiresAt - now) / 1000)) : null;
 
   useEffect(() => {
-    if (timeLeft <= 0) {
-      clearSession();
-      alert("Session expired! Redirecting to home page.");
-      navigate("/");
-      return;
-    }
-
-    const timer = setInterval(() => {
-      setTimeLeft((prev) => prev - 1);
-    }, 1000);
-
-    return () => clearInterval(timer);
+    if (timeLeft !== 0) return;
+    releaseSession();
+    alert("Your seat hold ran out, so the seats went back on sale. Redirecting to home page.");
+    navigate("/");
   }, [timeLeft, navigate]);
 
+  // Closing or reloading the tab gives the seats back
   useEffect(() => {
     const handleBeforeUnload = (event) => {
       event.preventDefault();
       event.returnValue =
         "Are you sure you want to leave? This will cancel the booking session.";
     };
+    const handlePageHide = () => releaseSession({ keepalive: true });
 
     window.addEventListener("beforeunload", handleBeforeUnload);
-
+    window.addEventListener("pagehide", handlePageHide);
     return () => {
       window.removeEventListener("beforeunload", handleBeforeUnload);
+      window.removeEventListener("pagehide", handlePageHide);
     };
   }, []);
 
+  // Going anywhere but checkout gives the seats back
   useEffect(() => {
-    localStorage.setItem("timeLeft", timeLeft.toString());
-  }, [timeLeft]);
-
-  useEffect(() => {
-    const handleNavigation = (event) => {
-      if (
-        !window.confirm(
-          "Are you sure you want to leave? This will cancel the booking session."
-        )
-      ) {
-        event.preventDefault();
-      } else {
-        clearSession();
+    clearTimeout(pendingRelease);
+    return () => {
+      if (!continuing.current) {
+        pendingRelease = setTimeout(() => releaseSession(), 0);
       }
     };
-
-    window.addEventListener("popstate", handleNavigation);
-
-    return () => {
-      window.removeEventListener("popstate", handleNavigation);
-    };
-  }, [navigate]);
+  }, []);
 
   const [limitHit, setLimitHit] = useState(false);
 
@@ -191,7 +200,7 @@ const SeatsPage = () => {
       if (adultTickets > 0) setAdultTickets(adultTickets - 1);
       else setChildTickets(Math.max(childTickets - 1, 0));
       setLimitHit(false);
-    } else if (selectedSeats.length < 6) {
+    } else if (selectedSeats.length < MAX_SEATS) {
       setSelectedSeats([...selectedSeats, seat]);
       setAdultTickets(adultTickets + 1);
     } else {
@@ -203,37 +212,31 @@ const SeatsPage = () => {
     // Join the showtime room
     socket.emit("join-showtime", showtimeId);
 
-    // Listen for seat lock events
-    socket.on("seats-locked", ({ seats, sessionId }) => {
-      const currentSessionId = sessionStorage.getItem("bookingSessionId");
-
-      // Only lock seats if they're from a different session
-      if (sessionId !== currentSessionId) {
-        setLockedSeats((prevLockedSeats) => [...prevLockedSeats, ...seats]);
-        console.log("Seats locked:", seats);
-      }
+    // Seats other people pick. Our own holds are skipped by their tag.
+    socket.on("seats-locked", ({ seats, holdTag, expiresAt: until }) => {
+      if (holdTag === getHoldTag()) return;
+      setLockedSeats((prev) => {
+        const next = { ...prev };
+        for (const seat of seats) next[seat] = until || Date.now() + 5 * 60 * 1000;
+        return next;
+      });
     });
 
-    // Listen for seat unlock events
-    socket.on("seats-unlocked", ({ seats, sessionId }) => {
-      const currentSessionId = sessionStorage.getItem("bookingSessionId");
-
-      // Only unlock seats if they're from a different session
-      if (sessionId !== currentSessionId) {
-        setLockedSeats((prevLockedSeats) =>
-          prevLockedSeats.filter((seat) => !seats.includes(seat))
-        );
-        console.log("Seats unlocked:", seats);
-      }
+    socket.on("seats-unlocked", ({ seats, holdTag }) => {
+      if (holdTag === getHoldTag()) return;
+      setLockedSeats((prev) => {
+        const next = { ...prev };
+        for (const seat of seats) delete next[seat];
+        return next;
+      });
     });
 
     // Listen for seats booked events
     socket.on("seats-booked", ({ seats }) => {
-      setShowtimeDetails((prevDetails) => ({
+      setShowtimeDetails((prevDetails) => prevDetails && ({
         ...prevDetails,
         bookedSeats: [...prevDetails.bookedSeats, ...seats],
       }));
-      console.log("Seats booked:", seats);
     });
 
     // Cleanup on component unmount
@@ -245,13 +248,19 @@ const SeatsPage = () => {
     };
   }, [socket, showtimeId]);
 
+  // Holds by others that have run out drop off the map without waiting for
+  // an event, and our own seats are never shown as someone else's.
+  const locked = Object.keys(lockedSeats).filter(
+    (seat) => lockedSeats[seat] > now && !selectedSeats.includes(seat)
+  );
+
   if (!showtimeDetails) {
     return <LoadingScreen />;
   }
 
-  const minutes = Math.floor(timeLeft / 60);
-  const seconds = ("0" + (timeLeft % 60)).slice(-2);
-  const lowTime = timeLeft < 120;
+  const minutes = timeLeft === null ? "-" : Math.floor(timeLeft / 60);
+  const seconds = timeLeft === null ? "--" : ("0" + (timeLeft % 60)).slice(-2);
+  const lowTime = timeLeft !== null && timeLeft < 60;
 
   return (
     <div className="mx-auto max-w-7xl px-4 pb-10 md:px-8">
@@ -295,7 +304,7 @@ const SeatsPage = () => {
           <SeatMap
             seats={seats}
             selected={selectedSeats}
-            locked={lockedSeats}
+            locked={locked}
             booked={showtimeDetails.bookedSeats}
             onToggle={handleSeatClick}
           />
@@ -307,7 +316,8 @@ const SeatsPage = () => {
           <ul className="mt-3 flex min-h-[2.25rem] flex-wrap gap-2" aria-live="polite">
             {selectedSeats.length === 0 && (
               <li className="text-sm text-paper/50">
-                Tap a seat on the map. You can take up to six.
+                Tap a seat on the map. You can take up to six, and they&apos;re
+                yours until the timer runs out.
               </li>
             )}
             <AnimatePresence initial={false}>
@@ -335,6 +345,11 @@ const SeatsPage = () => {
               Six seats is the most one booking can hold.
             </p>
           )}
+          {holdError && (
+            <p className="mt-2 text-sm text-rose-400" role="alert">
+              {holdError}
+            </p>
+          )}
 
           <TicketSelection
             selectedSeats={selectedSeats}
@@ -348,9 +363,12 @@ const SeatsPage = () => {
 
           <ActionButtons
             selectedSeats={selectedSeats}
-            disabled={selectedSeats.length !== adultTickets + childTickets}
+            disabled={!ready || selectedSeats.length !== adultTickets + childTickets}
+            onContinue={() => {
+              continuing.current = true;
+            }}
             onBack={() => {
-              clearSession();
+              releaseSession();
               navigate(-1);
             }}
           />

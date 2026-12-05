@@ -41,7 +41,7 @@ exports.authLoginPOST = async function (body) {
       throw new Error('Invalid password');
     }
 
-    const token = jwt.sign({ userId: user._id, isAdmin: user.isAdmin }, secretKey, { expiresIn: '1h' });
+    const token = jwt.sign({ userId: user._id, isAdmin: user.isAdmin, isDemo: Boolean(user.isDemo) }, secretKey, { expiresIn: '1h' });
     return { token };
   } catch (err) {
     throw new Error(err.message);

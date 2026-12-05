@@ -25,7 +25,26 @@ flowchart LR
     API --> Redis
 ```
 
-When you pick seats, the API locks them in Redis for 15 minutes and sends a Socket.io event to everyone else on that showtime, so those seats show as locked on their screens. Paying turns the lock into a booking in MongoDB.
+When you pick seats, the API holds them in Redis for 5 minutes and sends a Socket.io event to everyone else on that showtime, so those seats show as taken on their screens. The countdown doesn't restart when you change seats. Paying turns the hold into a booking in MongoDB. Leaving the page, or letting the timer run out, puts the seats back on sale.
+
+### Limits
+
+The site has a public demo account that many people share, so the limits below are counted per network address as well as per account. Without them one visitor could hold or book a whole showing. The numbers live in `backend/src/config/limits.js`.
+
+| Limit | Default |
+| --- | --- |
+| Seats per hold and per booking | 6 |
+| How long a hold lasts | 5 minutes (`SEAT_HOLD_SECONDS`) |
+| Open holds at once | 2 per address, 2 per account (the demo account only has the address limit) |
+| Seats of one showing on hold at once, across everyone | 30% (60 of 200) |
+| Holding the same seat again | twice per address per 30 minutes |
+| Booked seats per showing | 12 per address, 12 per account, and at most half the showing for the demo account |
+| Unpaid bookings | stop blocking their seats when the hold runs out |
+| Requests per address | login 10 per 15 min, sign-up 5 per hour, new holds 12 per 10 min, seat changes 90 per minute, bookings 6 per 10 min and 20 per day, payments 10 per 10 min |
+
+Demo bookings are cleared every night when the deploy workflow re-seeds the data.
+
+The API reads the caller's address from the last `X-Forwarded-For` entry, which the Azure Container Apps ingress adds. Set `TRUST_PROXY=0` if nothing sits in front of the API, or to the number of proxies if there are more.
 
 ## Run it locally
 

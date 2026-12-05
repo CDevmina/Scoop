@@ -5,6 +5,10 @@ const { getSocketIO } = require('../utils/socketUtil');
 
 jest.mock('../utils/mongoUtil');
 jest.mock('../utils/socketUtil');
+jest.mock('../utils/redisClient', () => ({}));
+jest.mock('../utils/redisService');
+
+const Holds = require('../utils/redisService');
 
 const MOVIE_ID = '60f1b7e7c50b02b4c8cfc047';
 const USER_ID = '60f1b7e7c50b02b4c8cfc048';
@@ -25,6 +29,7 @@ describe('BookingsService', () => {
       findOne: jest.fn(),
       insertOne: jest.fn(),
       deleteOne: jest.fn(),
+      updateOne: jest.fn(),
       toArray: jest.fn()
     };
     getDB.mockReturnValue(dbMock);
@@ -35,8 +40,10 @@ describe('BookingsService', () => {
   });
 
   describe('createBooking', () => {
+    const SESSION = 'hold_test';
+    const holder = { userId: USER_ID, isDemo: false, clientKey: 'c1' };
     const body = {
-      bookingNumber: 'FR-1001',
+      sessionId: SESSION,
       movieId: MOVIE_ID,
       showtimeId: 'st-1',
       seats: [{ seatNumber: 'A1' }, { seatNumber: 'A2' }],
@@ -44,27 +51,46 @@ describe('BookingsService', () => {
       childTickets: 1,
       amount: 2500
     };
+    const EXPIRES_AT = Date.now() + 60_000;
+    const liveHold = (overrides = {}) => ({
+      sessionId: SESSION,
+      userId: USER_ID,
+      showtimeId: 'st-1',
+      bookingNumber: 'BK1',
+      selectedSeats: ['A2', 'A1'],
+      expiresAt: EXPIRES_AT,
+      ...overrides
+    });
 
-    it('stores a pending booking and tells everyone on the showtime', async () => {
-      const created = { _id: new ObjectId(BOOKING_ID), ...body, status: 'PENDING' };
+    beforeEach(() => {
+      Holds.getSession.mockResolvedValue(liveHold());
+      Holds.attachBooking.mockResolvedValue({});
+    });
+
+    it('stores a pending booking that runs out with the hold', async () => {
+      const created = { _id: new ObjectId(BOOKING_ID), status: 'PENDING' };
       dbMock.findOne.mockResolvedValueOnce({ _id: new ObjectId(MOVIE_ID), title: 'Movie 1' });
-      dbMock.toArray.mockResolvedValueOnce([]);
+      dbMock.toArray.mockResolvedValue([]);
       dbMock.insertOne.mockResolvedValueOnce({ insertedId: created._id });
       dbMock.findOne.mockResolvedValueOnce(created);
 
-      const result = await BookingsService.createBooking(body, USER_ID);
+      const result = await BookingsService.createBooking(body, holder);
 
       expect(result).toBe(created);
       expect(dbMock.insertOne).toHaveBeenCalledWith(expect.objectContaining({
-        bookingNumber: 'FR-1001',
-        movieId: ObjectId.createFromHexString(MOVIE_ID),
+        bookingNumber: 'BK1',
+        movieId: new ObjectId(MOVIE_ID),
         userId: ObjectId.createFromHexString(USER_ID),
         showtimeId: 'st-1',
         seats: body.seats,
         status: 'PENDING',
+        sessionId: SESSION,
+        clientKey: 'c1',
+        isDemo: false,
+        expiresAt: new Date(EXPIRES_AT),
         createdAt: expect.any(Date)
       }));
-      expect(ioMock.to).toHaveBeenCalledWith('showtime-st-1');
+      expect(Holds.attachBooking).toHaveBeenCalledWith(expect.objectContaining({ sessionId: SESSION }), BOOKING_ID);
       expect(roomMock.emit).toHaveBeenCalledWith('seats-booked', {
         seats: ['A1', 'A2'],
         showtimeId: 'st-1',
@@ -72,34 +98,133 @@ describe('BookingsService', () => {
       });
     });
 
+    it('needs a seat hold', async () => {
+      await expect(BookingsService.createBooking({ ...body, sessionId: undefined }, holder))
+        .rejects.toThrow('a booking needs a seat hold');
+      expect(dbMock.insertOne).not.toHaveBeenCalled();
+    });
+
+    it('refuses a hold that has run out', async () => {
+      Holds.getSession.mockResolvedValue(null);
+      await expect(BookingsService.createBooking(body, holder)).rejects.toThrow('Session not found');
+      expect(dbMock.insertOne).not.toHaveBeenCalled();
+    });
+
+    it("refuses someone else's hold", async () => {
+      Holds.getSession.mockResolvedValue(liveHold({ userId: '60f1b7e7c50b02b4c8cfc04a' }));
+      await expect(BookingsService.createBooking(body, holder)).rejects.toThrow('Unauthorized');
+    });
+
+    it('refuses seats that are not on the hold', async () => {
+      await expect(BookingsService.createBooking(
+        { ...body, seats: [{ seatNumber: 'A1' }, { seatNumber: 'J23' }] }, holder
+      )).rejects.toThrow('The booking must be for the seats on your hold');
+    });
+
+    it('books a hold only once', async () => {
+      Holds.getSession.mockResolvedValue(liveHold({ bookingId: BOOKING_ID }));
+      await expect(BookingsService.createBooking(body, holder)).rejects.toThrow('already been booked');
+    });
+
     it('rejects an empty seat list', async () => {
-      await expect(BookingsService.createBooking({ ...body, seats: [] }, USER_ID))
+      await expect(BookingsService.createBooking({ ...body, seats: [] }, holder))
         .rejects.toThrow('Seats cannot be empty');
       expect(dbMock.insertOne).not.toHaveBeenCalled();
     });
 
     it('rejects a ticket count that does not match the seats', async () => {
-      await expect(BookingsService.createBooking({ ...body, adultTickets: 2 }, USER_ID))
+      await expect(BookingsService.createBooking({ ...body, adultTickets: 2 }, holder))
         .rejects.toThrow('Number of tickets (3) must match number of seats (2)');
       expect(dbMock.insertOne).not.toHaveBeenCalled();
     });
 
-    it('rejects an unknown movie', async () => {
+    it('rejects a movie that is not showing at this showtime', async () => {
       dbMock.findOne.mockResolvedValueOnce(null);
 
-      await expect(BookingsService.createBooking(body, USER_ID))
+      await expect(BookingsService.createBooking(body, holder))
         .rejects.toThrow('Invalid movie ID: Movie not found');
+      expect(dbMock.findOne).toHaveBeenCalledWith({
+        _id: ObjectId.createFromHexString(MOVIE_ID),
+        'cinemas.formats.showtimes.showtimeId': 'st-1'
+      });
+    });
+
+    it('caps seats per address for one showing', async () => {
+      dbMock.findOne.mockResolvedValueOnce({ _id: new ObjectId(MOVIE_ID) });
+      // 11 seats already booked from this address
+      dbMock.toArray.mockResolvedValueOnce([{ seats: Array(11).fill({ seatNumber: 'x' }) }]);
+
+      const err = await BookingsService.createBooking(body, holder).catch((e) => e);
+      expect(err.message).toContain('You can book at most 12 seats for one showing');
+      expect(err.status).toBe(429);
       expect(dbMock.insertOne).not.toHaveBeenCalled();
+    });
+
+    it('keeps the demo account to half a showing', async () => {
+      dbMock.findOne.mockResolvedValueOnce({ _id: new ObjectId(MOVIE_ID) });
+      dbMock.toArray
+        .mockResolvedValueOnce([]) // this address
+        .mockResolvedValueOnce([{ seats: Array(99).fill({ seatNumber: 'x' }) }]); // whole demo account
+
+      await expect(BookingsService.createBooking(body, { ...holder, isDemo: true }))
+        .rejects.toThrow('The demo account has booked as many seats for this showing as it can');
     });
 
     it('refuses seats that are already booked', async () => {
       dbMock.findOne.mockResolvedValueOnce({ _id: new ObjectId(MOVIE_ID) });
-      dbMock.toArray.mockResolvedValueOnce([{ seats: [{ seatNumber: 'A1' }] }]);
+      dbMock.toArray
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ seats: [{ seatNumber: 'A1' }] }]);
 
-      await expect(BookingsService.createBooking(body, USER_ID))
+      await expect(BookingsService.createBooking(body, holder))
         .rejects.toThrow('One or more selected seats are already booked');
       expect(dbMock.insertOne).not.toHaveBeenCalled();
       expect(roomMock.emit).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('processPayment', () => {
+    const payment = {
+      bookingNumber: 'BK1', paypalOrderId: 'DEMO-1', paymentMethod: 'PAYPAL', amount: 2500, status: 'COMPLETED'
+    };
+    const pending = (overrides = {}) => ({
+      _id: new ObjectId(BOOKING_ID), status: 'PENDING', sessionId: 'hold_test',
+      expiresAt: new Date(Date.now() + 60_000), ...overrides
+    });
+
+    it('confirms the booking for good and ends the hold quietly', async () => {
+      const hold = { sessionId: 'hold_test' };
+      dbMock.findOne.mockResolvedValueOnce(pending());
+      Holds.getSession.mockResolvedValue(hold);
+
+      const result = await BookingsService.processPayment(payment, USER_ID);
+
+      expect(result.status).toBe('COMPLETED');
+      expect(dbMock.updateOne).toHaveBeenCalledWith(
+        { _id: new ObjectId(BOOKING_ID) },
+        expect.objectContaining({
+          $set: expect.objectContaining({ status: 'CONFIRMED' }),
+          $unset: { expiresAt: '' }
+        })
+      );
+      expect(Holds.deleteSession).toHaveBeenCalledWith(hold, { announce: false });
+    });
+
+    it('refuses to pay for a booking whose hold ran out', async () => {
+      dbMock.findOne.mockResolvedValueOnce(pending({ expiresAt: new Date(Date.now() - 1) }));
+
+      await expect(BookingsService.processPayment(payment, USER_ID))
+        .rejects.toThrow('Your seat hold ran out before payment');
+      expect(dbMock.updateOne).toHaveBeenCalledWith(
+        { _id: new ObjectId(BOOKING_ID), status: 'PENDING' },
+        { $set: expect.objectContaining({ status: 'EXPIRED' }) }
+      );
+    });
+
+    it('refuses a booking that is no longer pending', async () => {
+      dbMock.findOne.mockResolvedValueOnce(pending({ status: 'CANCELLED' }));
+      await expect(BookingsService.processPayment(payment, USER_ID)).rejects.toThrow('Booking already processed');
     });
   });
 

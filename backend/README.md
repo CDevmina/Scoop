@@ -117,19 +117,29 @@ The REST API provides the following endpoints:
   - Responses:
     - `200`: Booking details
 
+- **Hold seats**
+  - **POST** `/booking/session` starts a hold, **PUT** `/booking/session/{sessionId}` changes its seats, **DELETE** `/booking/session/{sessionId}` gives them back.
+  - A hold lasts 5 minutes from when it starts. Changing seats doesn't extend it.
+  - Responses: `200`, `400` for bad input or a seat someone else holds, `429` when a limit is hit (see Limits in the main README).
+
 - **Create a booking**
-  - **POST** `/bookings`
+  - **POST** `/booking`
   - Request body:
     ```json
     {
+      "sessionId": "hold_0b7c4e8e-5d1f-4c55-9a59-2f8f0a9a1c11",
       "movieId": "640f1b7e7c50b02b4c8cfc03",
-      "seats": ["A1", "A2"],
-      "bookingDate": "2024-12-02T14:00:00Z"
+      "showtimeId": "640f1b7e7c50b02b4c8cfc05",
+      "seats": [{ "seatNumber": "A1" }, { "seatNumber": "A2" }],
+      "adultTickets": 2,
+      "childTickets": 0
     }
     ```
+  - The seats must be exactly the ones on the hold named by `sessionId`, and the hold must belong to the caller.
   - Responses:
-    - `201`: Booking created successfully
+    - `201`: Booking created, status `PENDING` until paid
     - `400`: Invalid input
+    - `429`: Over a per-showing booking limit
 
 ### Security
 

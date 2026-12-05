@@ -35,7 +35,7 @@ describe('AuthService', () => {
       expect(dbMock.collection).toHaveBeenCalledWith('users');
       expect(dbMock.findOne).toHaveBeenCalledWith({ email: 'test@example.com' });
       expect(bcryptjs.compare).toHaveBeenCalledWith('password', 'hashedPassword');
-      expect(jwt.sign).toHaveBeenCalledWith({ userId: user._id, isAdmin: user.isAdmin }, expect.any(String), { expiresIn: '1h' });
+      expect(jwt.sign).toHaveBeenCalledWith({ userId: user._id, isAdmin: user.isAdmin, isDemo: false }, expect.any(String), { expiresIn: '1h' });
     });
 
     it('should throw an error if user not found', async () => {

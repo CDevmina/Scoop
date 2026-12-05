@@ -2,15 +2,19 @@
 
 var utils = require('../utils/writer.js');
 var Bookings = require('../service/BookingsService');
+var { holderFrom } = require('../utils/clientKey');
+var { statusFor } = require('../utils/errors');
 
 module.exports.createBooking = function createBooking(req, res, next, body) {
-  const userId = req.user && req.user.userId;
-  Bookings.createBooking(body, userId)
+  holderFrom(req)
+    .then(function (holder) {
+      return Bookings.createBooking(body, holder);
+    })
     .then(function (response) {
       utils.writeJson(res, response, 201);
     })
     .catch(function (response) {
-      utils.writeJson(res, { message: response.message }, 400);
+      utils.writeJson(res, { message: response.message }, statusFor(response, 400));
     });
 };
 
